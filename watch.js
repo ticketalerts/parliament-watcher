@@ -38,8 +38,8 @@ const budapestDay = ms => new Date(ms).toLocaleDateString('en-CA', { timeZone: '
 // looks exactly like a day without visits. So: click any day the calendar allows, and let the
 // page's own events request ask for the day we want (?date=, as the page itself used to ask).
 // That answer lists sold-out slots too. Returns the events the page loaded for that day.
-async function loadDay(page, iso, ask, onlyMarketable) {
-  ask(iso, onlyMarketable);
+async function loadDay(page, iso, ask) {
+  ask(iso);
   const picker = page.locator('bs-datepicker-container, .bs-datepicker').first();
   const resp = page.waitForResponse(r => r.url().includes('/rest/production/480000/events') && r.status() === 200, { timeout: 30000 });
   resp.catch(() => {});
@@ -58,19 +58,8 @@ async function loadDay(page, iso, ask, onlyMarketable) {
 }
 
 async function eventsForDate(page, iso, ask) {
-  const body = await loadDay(page, iso, ask, false);
+  const body = await loadDay(page, iso, ask);
   const events = (body.events || []).filter(e => budapestDay(e.startDate) === iso);
-  // An 'available' slot is not always one a visitor can buy (a user clicked straight through and found nothing).
-  // Ask the page's public list too and log the difference, to learn whether alerts should rely on it.
-  if (events.some(e => e.status === 'available')) {
-    try {
-      const pub = new Set(((await loadDay(page, iso, ask, true)).events || []).map(e => e.id));
-      for (const e of events) if (e.status === 'available') e.public = pub.has(e.id);
-    } catch (err) { console.log(iso, 'public list check failed:', err.message); }
-    // An empty public answer hides the date picker; reload so the next date can use it again.
-    ask(iso, false);
-    await page.reload({ waitUntil: 'networkidle', timeout: 60000 }).catch(() => {});
-  }
   // Past the last day jegymester sells for: not on sale yet, which is not the same as no visits.
   if (!events.length && Number(body.maxDate) && budapestMidnight(iso) > Number(body.maxDate)) return { events, notOnSale: true, note: 'not on sale yet' };
   return { events, ...(events.length ? {} : { note: 'no visits that day' }) };
@@ -80,29 +69,31 @@ async function checkOnce(browser, dates) {
   const ctx = await browser.newContext({ locale: 'en-US', timezoneId: 'Europe/Budapest', serviceWorkers: 'block', viewport: { width: 1280, height: 1400 } });
   const page = await ctx.newPage();
   page.setDefaultTimeout(20000);
-  // A stuck page must never stall the watcher: give up on this round after 8 minutes.
+  // A slow or stuck page must never stall the watcher: after 5 minutes, report the dates done so far.
+  const out = {};
   let timer;
-  const stuck = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('check took over 8 minutes, giving up on this round')), 5 * 60000); });
+  const stuck = new Promise(r => { timer = setTimeout(r, 5 * 60000); });
   try {
-    return await Promise.race([stuck, checkDates(page, dates)]);
+    await Promise.race([stuck, checkDates(page, dates, out)]);
+    if (!Object.keys(out).length) throw new Error('no date loaded within 5 minutes');
+    return out;
   } finally { clearTimeout(timer); await Promise.race([ctx.close(), sleep(10000)]).catch(() => {}); }
 }
 
-async function checkDates(page, dates) {
+async function checkDates(page, dates, out) {
   {
-    let wanted = null, marketable = false;
+    let wanted = null;
     await page.route('**/rest/production/480000/events*', route => {
       if (!wanted) return route.continue();
       const url = new URL(route.request().url());
-      url.search = `?date=${budapestMidnight(wanted)}${marketable ? '&onlyMarketable=true' : ''}`;
+      url.search = `?date=${budapestMidnight(wanted)}`;
       return route.continue({ url: url.toString() });
     });
     await page.goto(PAGE, { waitUntil: 'networkidle', timeout: 90000 });
-    const out = {};
     let errors = 0;
     for (const iso of dates) {
       if (page.isClosed()) break;
-      try { out[iso] = await eventsForDate(page, iso, (d, m) => { wanted = d; marketable = m; }); }
+      try { out[iso] = await eventsForDate(page, iso, d => { wanted = d; }); }
       catch (err) { errors++; console.log(iso, 'skipped:', err.message); }
       await page.keyboard.press('Escape').catch(() => {});
     }
@@ -133,7 +124,7 @@ async function main() {
         const result = dates.length ? await checkOnce(browser, dates) : {};
         if (!dates.length) console.log(new Date().toISOString(), 'nobody is waiting for a date right now');
         for (const [iso, r] of Object.entries(result)) {
-          console.log(new Date().toISOString(), iso, r.note || r.events.map(e => `${budapestTime(e.startDate)} ${e.status}${'public' in e ? (e.public ? ' (public)' : ' (NOT in public list)') : ''}`).join(' | ') || 'no events');
+          console.log(new Date().toISOString(), iso, r.note || r.events.map(e => `${budapestTime(e.startDate)} ${e.status}`).join(' | ') || 'no events');
         }
         let r = await site('/api/watcher/report', { results: result });
         console.log(`site: ${r.opened} slot(s) opened, ${r.queued} alert email(s) queued, ${r.sent} sent, ${r.remaining} waiting`);
