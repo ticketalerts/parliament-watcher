@@ -41,7 +41,10 @@ const budapestDay = ms => new Date(ms).toLocaleDateString('en-CA', { timeZone: '
 async function loadDay(page, iso, ask) {
   ask(iso);
   const picker = page.locator('bs-datepicker-container, .bs-datepicker').first();
-  const resp = page.waitForResponse(r => r.url().includes('/rest/production/480000/events') && r.status() === 200, { timeout: 30000 });
+  // Only the answer for this date: the page can fire a second request whose late answer
+  // would otherwise be taken for the next date.
+  const want = `date=${budapestMidnight(iso)}`;
+  const resp = page.waitForResponse(r => r.url().includes('/rest/production/480000/events') && r.url().includes(want) && r.status() === 200, { timeout: 30000 });
   resp.catch(() => {});
   let clicked = false;
   try {
